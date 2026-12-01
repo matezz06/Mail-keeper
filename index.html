@@ -83,7 +83,7 @@
 
 <script>
 "use strict";
-const APP_VERSION="1.5.2";
+const APP_VERSION="1.5.3";
 /* ================= config & storage ================= */
 const LS = {
   clientId: "hp_client_id",
@@ -221,18 +221,22 @@ function parsePackageCore(msg, subject, from, body, dateIso){
   const zNum = body.match(/Z\s?\d{3}\s?\d{4}\s?\d{3}/);
   if(zNum){
     item.carrier="Zásilkovna"; item.tracking=zNum[0]; item.key=zNum[0].replace(/\s/g,"");
-    const shop = body.match(/od odes[ií]latele\s+(.{2,40}?)\s+(?:je|jsou|připraven)/i);
+    const shop = body.match(/od odes[ií]latele\s+(.{2,40}?)\s+(?:je|jsou|připraven)/i)
+      || body.match(/zásilk[aau]?\s+od\s+(.{2,40}?)\s+(?:právě\s+)?dorazila/i);
     if(shop) item.shop=shop[1].trim(); else if(f.includes("temu")) item.shop="Temu";
     if(PICKED_RX.test(subject)){ item.status="Vyzvednuto"; item.picked=true; return item; }
     if(/vrátit|vrácena odesílateli|vrací/i.test(subject)){ item.status="Nevyzvednuto — vrací se odesílateli"; return item; }
-    const heslo = body.match(/[Hh]eslo pro vydání zásilky je\s+([A-Z0-9]{4,8})/);
+    const heslo = body.match(/[Hh]eslo pro vydání zásilky je\s+([A-Z0-9]{4,8})/)
+      || body.match(/k[oó]d(?:u|em)?\s*:?\s*((?:\d\s+){4,7}\d)(?!\d)/);          /* Z-BOX: kód v šesti políčkách */
     const trustedSender = f.includes("zasilkovna")||f.includes("packeta")||f.includes("allegromail")||f.includes("temu");
-    const zReady = /je (pro v[áa]s )?připravena|připravena (na výdejním|k vyzvednutí|k výdeji|k odběru)|poslední (den|možnost)|arrived at the pick.?up|ready for pick.?up|pick.?up location/i.test(subject+" "+body);
+    const zReady = /je (pro v[áa]s )?připravena|připravena (na výdejním|k vyzvednutí|k výdeji|k odběru)|dorazila do Z-?BOXu|poslední (den|možnost)|arrived at the pick.?up|ready for pick.?up|pick.?up location/i.test(subject+" "+body);
     // Real "ready" mails always carry the release password; e-shop "handed to carrier" mails never do.
     if(!heslo && !(trustedSender && zReady)) return null;
     item.status="Připraveno k vyzvednutí";
-    if(heslo) item.code=heslo[1];
-    const place = body.match(/výdejním místě\s+(.{5,110}?)\.\s/); if(place) item.pickup_place=place[1].trim();
+    if(heslo) item.code=heslo[1].replace(/\s+/g,"");
+    const place = body.match(/výdejním místě\s+(.{5,110}?)\.\s/)
+      || body.match(/(Z-?BOX\s+[A-ZÁ-Ž][^()]{5,80}?\([^()]{2,40}\))/);            /* Z-BOX Praha 10, …, ulice (název) */
+    if(place) item.pickup_place=place[1].trim();
     const dl = body.match(/nejpozději dne\s+(\d{1,2}\.?\s*[a-záéěíóúůýžščřď]+(?:\s*\d{4})?|\d{1,2}\.\s*\d{1,2}\.(?:\s*\d{4})?)/i);
     if(dl) item.deadline = czDateToIso(dl[1]) || numDateToIso(dl[1]);
     if(!item.deadline && /zítra je poslední/i.test(body)) item.deadline = addDays(emailDay,1);
