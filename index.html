@@ -83,7 +83,7 @@
 
 <script>
 "use strict";
-const APP_VERSION="1.5.3";
+const APP_VERSION="1.5.4";
 /* ================= config & storage ================= */
 const LS = {
   clientId: "hp_client_id",
@@ -252,7 +252,13 @@ function parsePackageCore(msg, subject, from, body, dateIso){
     const num = body.match(/bal[íi]k\s+(\d{10,16})/i) || body.match(/(\d{14})/); if(num){item.tracking=num[1]; item.key="dpd"+num[1];}
     if(!item.key) return null;
     if(PICKED_RX.test(subject)){ item.status="Doručeno / vyzvednuto"; item.picked=true; return item; }
-    if(/vrac|zůstal nevyzvednut/i.test(body)){ item.status="Nevyzvednuto — vrací se odesílateli"; item.note="Pokud o balík stále stojíte, domluvte se s odesílatelem na novém zaslání."; return item; }
+    const dpdHead=(subject+" "+body.slice(0,600));
+    if(/vezeme (ho|ji|jej)?\s*do|d[áa]me v[áa]m v[eě]d[eě]t|a\s+vezeme/i.test(dpdHead)){
+      item.transit=true; item.status="Na cestě";
+      const pl=body.match(/do výdejního místa\s+(.{5,80}?)(?:\s*\.|,\s*\d)/i); if(pl) item.pickup_place=pl[1].trim();
+      return item;
+    }
+    if(/vr[áa]cen[ao]?\s+(zp[ěe]t\s+)?odes[ií]lateli|vrac[íi](me)?\s+(se\s+)?(zp[ěe]t\s+)?odes[ií]lateli|z[ůu]stal[ao]?\s+nevyzvednut/i.test(dpdHead)){ item.status="Nevyzvednuto — vrací se odesílateli"; item.note="Pokud o balík stále stojíte, domluvte se s odesílatelem na novém zaslání."; return item; }
     if(/vyzvedněte|připraven/i.test(body)){
       item.status="Připraveno k vyzvednutí";
       const box = body.match(/(?:v|místě:)\s*(DPD[_ ]?box[^\n]{3,80}?)(?:\s*Kód|\.|\n)/i); if(box) item.pickup_place=box[1].trim();
@@ -465,6 +471,7 @@ function shopFromText(input){
     if((m=body.match(/zásilka od\s+([A-ZÁ-Ž0-9][^\n]{1,45}?)\s+je\s+připraven/i))) return m[1].trim();
     if((m=body.match(/Odes[íi]latel:?\s+(.{2,50}?)\s+(?:Č[íi]slo|PIN|Váha|Adresa|$)/i))) return m[1].trim();
     if((m=body.match(/od\s+odes[ií]latele\s+([^\s]{2,45}?)[\s,]/i))) return m[1].trim();
+    if((m=body.match(/u\s+odes[ií]latele\s+(.{2,45}?)\s+a\s+vezeme/i))) return m[1].trim();
     if((m=body.match(/bal[íi]k(?:u|y)?\s+od\s+([^\s]{2,45}?)\s+je\s+připraven/i))) return m[1].trim();
     if((m=body.match(/bal[íi]k(?:u|y)?\s+od\s+([^\n]{2,90}?)\s+jsme/i))) return m[1].trim();
   }
@@ -491,8 +498,18 @@ function parsePackage(msg, subject, from, body, dateIso){
   const isConfirm = (ORDER_CONFIRM_RX.test(subject)
       || /dekujeme za (vasi |tvou )?objednavk|objednavka byla uspesne prijata|objednavku jsme prijali|potvrzeni objednavky|prijali jsme (vasi |tvou )?objednavk/i.test(deaHead))
     && !/expedu|vyskladn|odeslan|odeslal|na ceste|je pripraven|k vyzvednuti/i.test(deaHead.split(" ::: ")[0]);
+  function sanePlace(s){
+    if(!s) return false;
+    if(/sledujte|klikn|st[áa]hn|track|podrobnost|aplikac|informac|@|pracovn[ií] dn/i.test(s)) return false;
+    return /\d/.test(s) || /\(/.test(s) || /box|po[šs]t|parcel|shop|dep[oe]|balík/i.test(s);
+  }
   let item = parsePackageCore(msg, subject, from, body, dateIso);
   if(item){
+    if(item.pickup_place && !sanePlace(item.pickup_place)) item.pickup_place=null;
+    if(!item.pickup_place && !item.transit && !item.picked){
+      const a=body.match(/([A-ZÁ-Ž][\w.&'’ -]{2,40}?)\s+((?:[A-ZÁ-Ž][a-zá-žý]+\s){1,3}\d+(?:\/\d+)?)\s+(\d{3}\s?\d{2})\s+([A-ZÁ-Ž][\w -]{2,25})/);
+      if(a && !/fakturač|dodac[ií]|hruby|matej/i.test(a[1])) item.pickup_place=a[1].trim()+", "+a[2].trim()+", "+a[4].trim();
+    }
     item.ids = ids;
     item._from = f;
     if(shopHint) item.shop = shopHint;
@@ -638,7 +655,9 @@ function simplifyProducts(list){
   const seen=new Set(); const out=[];
   for(let n of list){
     n=String(n||"").replace(/\s+/g," ").trim();
-    if(!n || /^(doprava|dopravn[ée]|sleva|alzaplus|poplatek|platba|baln[ée]|d[áa]rek|pojištění|služba)/i.test(n)) continue;
+    n=n.replace(/^[\d\s]{7,}/,"").replace(/sledovat (moji |vaši |mou )?z[áa]silku/ig," ").replace(/\s+/g," ").trim();
+    if(!n || n.length<4 || /^\d+$/.test(n)) continue;
+    if(/^(doprava|dopravn[ée]|sleva|alzaplus|poplatek|platba|baln[ée]|d[áa]rek|pojištění|služba)/i.test(n)) continue;
     let s=n;
     const cut=s.search(/\s[–-]\s|,/); if(cut>=12) s=s.slice(0,cut);
     if(s.length>45) s=s.slice(0,44).replace(/\s\S*$/,"")+"…";
