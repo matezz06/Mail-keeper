@@ -83,7 +83,7 @@
 
 <script>
 "use strict";
-const APP_VERSION="1.5.4";
+const APP_VERSION="2.0";
 /* ================= config & storage ================= */
 const LS = {
   clientId: "hp_client_id",
@@ -154,6 +154,51 @@ function editServer(){
 
 /* ================= Gmail fetch (přes vlastní server — v1.4) ================= */
 let RATE_BACKOFF_MS = 1500;   // testy si zkracují
+/* ===== v2.0: e-mail přečte jazykový model na serveru (/extract, Workers AI) ===== */
+async function srvExtract(payload){
+  const cfg=getPushCfg(); if(!cfg.url||!cfg.key) return null;
+  for(let a=0;a<2;a++){
+    try{
+      const r=await fetch(cfg.url.replace(/\/+$/,"")+"/extract?k="+encodeURIComponent(cfg.key),
+        {method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(payload)});
+      if(r.status===403||r.status===429){ await new Promise(s=>setTimeout(s,RATE_BACKOFF_MS)); continue; }
+      if(r.status===501) return {error:"no_ai"};
+      if(!r.ok) return null;
+      const j=await r.json().catch(()=>null);
+      if(j && j.error==="no_ai") return {error:"no_ai"};
+      return (j && j.ok && j.data && typeof j.data==="object") ? {ok:true,data:j.data} : null;
+    }catch(e){ return null; }
+  }
+  return null;
+}
+function aiApply(base, ai, ctx){
+  if(!ai || typeof ai!=="object") return base;
+  if(ai.typ==="jine" || ai.typ==="faktura") return base;
+  let item = base ? {...base} : {ids:[...(ctx.ids||[])], products:[], shop:null, _from:(ctx.from||"").toLowerCase(),
+      email_date:ctx.dateIso, key:"ai-"+(ctx.msgId||"").slice(0,24), carrier:null, status:null,
+      pickup_place:null, deadline:null, price:null, tracking:null, code:null, note:null};
+  const sane=v=>typeof v==="string" && v.trim() && !/^null$/i.test(v.trim());
+  if(ai.typ==="nakup"){ item.purchase=true; item.transit=false; }
+  else if(ai.typ==="zasilka" && sane(ai.stav)){
+    const st=ai.stav.trim();
+    if(st==="na_ceste"){ item.transit=true; item.picked=false; item.purchase=false; item.status="Na cestě"; }
+    else if(st==="pripraveno"){ item.transit=false; item.picked=false; item.purchase=false; if(!item.status || !/ipraven/.test(item.status)) item.status="Připraveno k vyzvednutí"; }
+    else if(st==="vyzvednuto"){ item.picked=true; item.transit=false; item.status="Vyzvednuto"; }
+    else if(st==="vraci_se"){ item.picked=false; item.transit=false; item.status="Nevyzvednuto — vrací se odesílateli"; }
+  }
+  if(sane(ai.obchod) && (!item.shop || /@/.test(item.shop) || /^(zásilkovna|ppl|dpd|gls|balíkovna|wedo|alza)$/i.test(item.shop))) item.shop=ai.obchod.trim().slice(0,60);
+  if(sane(ai.dopravce) && !item.carrier) item.carrier=ai.dopravce.trim().slice(0,30);
+  if(sane(ai.kod) && !item.code){ const k=ai.kod.replace(/\s+/g,""); if(/^[A-Za-z0-9]{3,10}$/.test(k)) item.code=k.toUpperCase(); }
+  if(sane(ai.misto) && !/sledujte|klikn|aplikac|track|st[áa]hn/i.test(ai.misto) && (!item.pickup_place || item.pickup_place.length<6)) item.pickup_place=ai.misto.trim().slice(0,110);
+  if(sane(ai.termin) && /^\d{4}-\d{2}-\d{2}/.test(ai.termin) && !item.deadline) item.deadline=ai.termin.slice(0,10);
+  if(Array.isArray(ai.cisla)){
+    const extra=ai.cisla.map(x=>normId(String(x||""))).filter(x=>/^[A-Z0-9]{6,20}$/.test(x) && !/^[67]\d{8}$/.test(x));
+    item.ids=[...new Set([...(item.ids||[]),...extra])];
+  }
+  if(Array.isArray(ai.obsah) && ai.obsah.length && !(item.products||[]).length) item.products=simplifyProducts(ai.obsah.map(x=>String(x||"")));
+  if((!item.key || /^(bg-|g2-|ai-)/.test(item.key)) && (item.ids||[]).length) item.key=(item.carrier||"shp")+item.ids[0];
+  return item;
+}
 async function gmail(path, params){
   const cfg = getPushCfg();
   if(!cfg.url || !cfg.key) throw new Error("SETUP");
@@ -804,7 +849,7 @@ async function fetchMessages(queries, maxTotal, cache, onProgress, onMsg){
   async function worker(){
     while(next<newIds.length && !fatal){
       const id=newIds[next++];
-      try{ const m=await gmail("messages/"+id,{format:"full"}); if(onMsg) onMsg(m); }
+      try{ const m=await gmail("messages/"+id,{format:"full"}); if(onMsg) await onMsg(m); }
       catch(e){ if(e.message==="SETUP"||e.message==="KEY"||e.message==="SRV_GMAIL"||e.message==="RATE"){ fatal=e; break; } }
       done++; if(onProgress && done%5===0) onProgress(done,newIds.length);
       await new Promise(r=>setTimeout(r,gap));
@@ -861,11 +906,17 @@ async function runScan(rounds){
   scanning=true; message=null; render();
   const cache = msgCacheLoad();
   let sinceSave=0;
-  const handleNew=(kind)=>(msg)=>{
+  let aiOff=false;
+  const handleNew=(kind)=>async(msg)=>{
     const subject=header(msg,"Subject"), from=header(msg,"From");
     const dateIso=new Date(+msg.internalDate).toISOString();
     const {text:body, html}=extractBody(msg.payload); msg._html=html;
-    const v = kind==="p" ? parsePackage(msg,subject,from,body,dateIso) : parseInvoice(msg,subject,from,body,dateIso);
+    let v = kind==="p" ? parsePackage(msg,subject,from,body,dateIso) : parseInvoice(msg,subject,from,body,dateIso);
+    if(kind==="p" && !aiOff && !SENDER_BLACKLIST_RX.test(from.toLowerCase()) && !MARKETING.test(subject) && !(v&&v.allegroBuy)){
+      const res=await srvExtract({subject, from, date:dateIso.slice(0,10), text:body.slice(0,4500)});
+      if(res && res.error==="no_ai") aiOff=true;
+      else if(res && res.ok) v=aiApply(v, res.data, {ids:(v&&v.ids)||extractIds(subject,body), from, dateIso, msgId:msg.id});
+    }
     cache.items[msg.id]={d:dateIso, k:kind, v:(v||0)};
     if(++sinceSave>=10){ sinceSave=0; msgCacheSave(cache); }   /* průběžně — přerušený pokus o nic nepřijde */
   };
