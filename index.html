@@ -83,7 +83,7 @@
 
 <script>
 "use strict";
-const APP_VERSION="2.0";
+const APP_VERSION="2.0.2";
 /* ================= config & storage ================= */
 const LS = {
   clientId: "hp_client_id",
@@ -174,21 +174,43 @@ async function srvExtract(payload){
 function aiApply(base, ai, ctx){
   if(!ai || typeof ai!=="object") return base;
   if(ai.typ==="jine" || ai.typ==="faktura") return base;
+  const sane=v=>typeof v==="string" && v.trim() && !/^null$/i.test(v.trim());
+  const text=String(ctx.text||"");
+  /* v2.0.2 — pravidla odvozená z modelace na 488 e-mailech (15. 12. 2026):
+     1) kód k vyzvednutí musí vypadat jako kód (4–8 znaků, ne číslo objednávky / hash / kód slitý s částkou);
+     2) „připraveno" od AI platí jen s důkazem (platný kód, pravidla už vidí připraveno, nebo jasná věta v textu),
+        jinak je to „připravena k předání dopravci" = na cestě;
+     3) konkrétní stav zásilky ruší příznaky nákup/pozadí — jinak by AI správně poznala Balíkovnu/DPD box a karta by stejně nevznikla;
+     4) bez pravidel, bez čísla zásilky a bez kódu AI nic nezakládá (newslettery, vlastní poznámky). */
+  const knownIds=[...((base&&base.ids)||[]), ...(ctx.ids||[]), ...(Array.isArray(ai.cisla)?ai.cisla:[])].map(x=>normId(String(x||"")));
+  let code=null;
+  if(sane(ai.kod)){ const k=ai.kod.replace(/\s+/g,"").toUpperCase(); if(/^[A-Z0-9]{4,8}$/.test(k) && /\d/.test(k) && !knownIds.includes(k)) code=k; }
+  let stav = sane(ai.stav) ? ai.stav.trim() : null;
+  const baseReady = base && !base.purchase && !base.transit && !base.picked && /ipraven|ček|k vyzvednutí/i.test(base.status||"") && !/nevyzved|vrac/i.test(base.status||"");
+  const textReady = STRONG_READY_RX.test(text);
+  if(stav==="pripraveno" && !(code || baseReady || textReady)) stav = "na_ceste";
+  const baseActionable = base && !base.purchase && !base.background && (base.status || base.picked || base.transit);
+  let typ = ai.typ;
+  if(typ==="nakup" && stav && stav!=="na_ceste" && (code || baseActionable || (stav==="pripraveno" && textReady))) typ="zasilka";
+  if(typ==="nakup" && baseActionable) typ=null;
+  if(!base){
+    const hasIds=(ctx.ids||[]).length || (Array.isArray(ai.cisla) && ai.cisla.some(x=>/^[A-Z0-9]{6,20}$/.test(normId(String(x||"")))));
+    if(!hasIds && !code) return null;
+  }
   let item = base ? {...base} : {ids:[...(ctx.ids||[])], products:[], shop:null, _from:(ctx.from||"").toLowerCase(),
       email_date:ctx.dateIso, key:"ai-"+(ctx.msgId||"").slice(0,24), carrier:null, status:null,
       pickup_place:null, deadline:null, price:null, tracking:null, code:null, note:null};
-  const sane=v=>typeof v==="string" && v.trim() && !/^null$/i.test(v.trim());
-  if(ai.typ==="nakup"){ item.purchase=true; item.transit=false; }
-  else if(ai.typ==="zasilka" && sane(ai.stav)){
-    const st=ai.stav.trim();
-    if(st==="na_ceste"){ item.transit=true; item.picked=false; item.purchase=false; item.status="Na cestě"; }
-    else if(st==="pripraveno"){ item.transit=false; item.picked=false; item.purchase=false; if(!item.status || !/ipraven/.test(item.status)) item.status="Připraveno k vyzvednutí"; }
-    else if(st==="vyzvednuto"){ item.picked=true; item.transit=false; item.status="Vyzvednuto"; }
-    else if(st==="vraci_se"){ item.picked=false; item.transit=false; item.status="Nevyzvednuto — vrací se odesílateli"; }
+  if(typ==="nakup"){ if(!item.status || item.background){ item.purchase=true; item.transit=false; } }
+  else if(typ==="zasilka" && stav){
+    item.purchase=false; item.background=false;
+    if(stav==="na_ceste"){ if(!baseReady){ item.transit=true; item.picked=false; item.status="Na cestě"; } }
+    else if(stav==="pripraveno"){ item.transit=false; item.picked=false; if(!item.status || !/ipraven/.test(item.status)) item.status="Připraveno k vyzvednutí"; }
+    else if(stav==="vyzvednuto"){ item.picked=true; item.transit=false; item.status="Vyzvednuto"; }
+    else if(stav==="vraci_se"){ item.picked=false; item.transit=false; item.status="Nevyzvednuto — vrací se odesílateli"; }
   }
   if(sane(ai.obchod) && (!item.shop || /@/.test(item.shop) || /^(zásilkovna|ppl|dpd|gls|balíkovna|wedo|alza)$/i.test(item.shop))) item.shop=ai.obchod.trim().slice(0,60);
   if(sane(ai.dopravce) && !item.carrier) item.carrier=ai.dopravce.trim().slice(0,30);
-  if(sane(ai.kod) && !item.code){ const k=ai.kod.replace(/\s+/g,""); if(/^[A-Za-z0-9]{3,10}$/.test(k)) item.code=k.toUpperCase(); }
+  if(code && (!item.code || !/\d/.test(item.code))) item.code=code;
   if(sane(ai.misto) && !/sledujte|klikn|aplikac|track|st[áa]hn/i.test(ai.misto) && (!item.pickup_place || item.pickup_place.length<6)) item.pickup_place=ai.misto.trim().slice(0,110);
   if(sane(ai.termin) && /^\d{4}-\d{2}-\d{2}/.test(ai.termin) && !item.deadline) item.deadline=ai.termin.slice(0,10);
   if(Array.isArray(ai.cisla)){
@@ -327,12 +349,14 @@ function parsePackageCore(msg, subject, from, body, dateIso){
     if(num){item.tracking=num[1]; item.key="alza"+num[1];}
     if(!item.key) return null;
     if(PICKED_RX.test(subject) || /vyzvednut[oa]\b|vyzvedli jste/i.test(s)){ item.carrier="Alza"; item.status="Vyzvednuto"; item.picked=true; return item; }
-    if(/připraveno v alzaboxu|alzaboxu/i.test(s) && !/chyst[áa]me|expedujeme|na cestě/i.test(s)){
+    const alzaBoxReady = /připraveno v alzaboxu|alzaboxu/i.test(s)
+      || (/poslední možnost|nezapomeňte|vyzvedn/i.test(s) && /AlzaBox/i.test(body) && /k[oó]d pro vyzvednut/i.test(body));   /* v2.0.1: připomínka „Máte poslední možnost na vyzvednutí nákupu" */
+    if(alzaBoxReady && !/chyst[áa]me|expedujeme|na cestě/i.test(s)){
       item.carrier="AlzaBox"; item.status="Připraveno v AlzaBoxu";
-      const place = body.match(/AlzaBoxu\s*[-–]?\s*(.{3,80}?)\s+na adrese\s+(.{5,80}?)\s*\.\s/);
+      const place = body.match(/AlzaBoxu\s*[-–]?\s*(.{3,80}?)\s+na adrese\s+(.{5,80}?)\s*(?:\.\s|\(|už\s)/);
       if(place) item.pickup_place = (place[1].trim()+", "+place[2].trim()).replace(/\s+/g," ");
       // HTML table reads as: "Kód pro vyzvednutí  Částka k úhradě  K vyzvednutí do  725 856  1347 Kč  Úterý 1.9. 23:59"
-      const vals = body.match(/K vyzvednut[íi] do\s+(\d{3}\s?\d{3})\s+(?:(\d[\d ]*?)\s?Kč\s+)?(?:[A-Za-zěščřžýáíéúůĚŠČŘŽÝÁÍÉÚŮ]+\s+)?(\d{1,2}\.\d{1,2}\.)\s*(\d{1,2}:\d{2})?/);
+      const vals = body.match(/K vyzvednut[íi] do[\s|]+(\d{3}\s?\d{3})[\s|]+(?:(\d[\d ]*?)\s?Kč[\s|]+)?(?:[A-Za-zěščřžýáíéúůĚŠČŘŽÝÁÍÉÚŮ]+\s+)?(\d{1,2}\.\s?\d{1,2}\.)\s*(\d{1,2}:\d{2})?/);
       if(vals){
         item.code = vals[1].replace(/\s/g," ");
         if(vals[2]) item.price = vals[2].trim()+" Kč";
@@ -340,7 +364,7 @@ function parsePackageCore(msg, subject, from, body, dateIso){
         if(vals[4]) item.status += " (do "+vals[4]+")";
       } else {
         const code = body.match(/K[oó]d pro vyzvednut[íi][^\d]{0,120}?(\d{3}\s?\d{3})/); if(code) item.code=code[1];
-        const dl = body.match(/(?:vyzvednut[íi] do|vyzvedn[ěe]te[^.]{0,40}?do)\s+(?:\S+\s+){0,6}?(\d{1,2}\.\s?\d{1,2}\.(?:\s?\d{4})?)/i); if(dl) item.deadline=numDateToIso(dl[1]);
+        const dl = body.match(/(?:vyzvednut[íi] do|vyzvedn[ěe]te[^.]{0,40}?do|už jen do)[\s|]+(?:\S+\s+){0,6}?(\d{1,2}\.\s?\d{1,2}\.(?:\s?\d{4})?)/i); if(dl) item.deadline=numDateToIso(dl[1]);
       }
       const prods = extractProducts(subject, body, msg._html); if(prods.length) item.products=prods;
       return item;
@@ -662,6 +686,16 @@ function assembleShipments(parsed){
       card.picked = true; card.status = lastPicked.status || "Vyzvednuto";
       card.transit = false;
     } else if(lastReady){ card.transit=false; card.picked=false; card.status=lastReady.status; }
+    /* v2.0.2: kód / termín / místo / dopravce ze CELÉHO příběhu — připomínka bez kódu ani e-mail obchodu
+       („je připravena k vyzvednutí!") nesmí kartě kód smazat; údaje dopravce mají přednost před údaji obchodu */
+    if(!card.picked && ready.length){
+      const isCar=i=>/(ppl\.cz|zasilkovna|packeta|balikovna|postaonline|cpost|gls|dpd|wedo|onebox|dhl|alza\.cz)/i.test(i._from||"");
+      const pool=[...ready].reverse().map((it,k)=>({it,k})).sort((a,b)=>(isCar(b.it)-isCar(a.it))||(a.k-b.k)).map(x=>x.it);
+      for(const f of ["code","deadline","pickup_place","carrier"]){
+        const src=pool.find(i=>i[f]);
+        if(src && (!card[f] || (isCar(src) && !isCar(lastReady)) || (f==="carrier" && /^zásilka$/i.test(card[f])))) card[f]=src[f];
+      }
+    }
     /* zombie: žádná nová zpráva → dávno to není "na cestě"; termín prošlý o víc než týden je vyřízená věc */
     const lastEv = Math.max.apply(null, items.map(i=>Date.parse(i.email_date)||0).concat([0]));
     const NOW = Date.now();
@@ -915,7 +949,7 @@ async function runScan(rounds){
     if(kind==="p" && !aiOff && !SENDER_BLACKLIST_RX.test(from.toLowerCase()) && !MARKETING.test(subject) && !(v&&v.allegroBuy)){
       const res=await srvExtract({subject, from, date:dateIso.slice(0,10), text:body.slice(0,4500)});
       if(res && res.error==="no_ai") aiOff=true;
-      else if(res && res.ok) v=aiApply(v, res.data, {ids:(v&&v.ids)||extractIds(subject,body), from, dateIso, msgId:msg.id});
+      else if(res && res.ok) v=aiApply(v, res.data, {ids:(v&&v.ids)||extractIds(subject,body), from, dateIso, msgId:msg.id, text:subject+" ::: "+body});
     }
     cache.items[msg.id]={d:dateIso, k:kind, v:(v||0)};
     if(++sinceSave>=10){ sinceSave=0; msgCacheSave(cache); }   /* průběžně — přerušený pokus o nic nepřijde */
@@ -923,10 +957,10 @@ async function runScan(rounds){
   try{
     const prog = (k,t)=>{ message={text:`Stahuji nové e-maily… (${k}/${t})`,kind:"info"}; render(); };
     const pk = await fetchMessages([
-      {query:"{připravena připraveno \"k vyzvednutí\" vyzvednutí vyzvedněte \"k výdeji\" \"k odběru\" AlzaBoxu \"čeká na vás\" \"poslední den\" uložení vyzvednuta doručena doručeno} newer_than:30d", max:80},
-      {query:"{zasilkovna packeta dpd ppl gls balikovna wedo allegromail temu drmax \"česká pošta\" balík zásilka kurýr} newer_than:30d", max:60},
-      {query:"{\"předali jsme\" \"předáno dopravci\" \"převzali jsme\" \"na cestě\" \"odeslali\" \"potvrzení objednávky\" \"potvrzujeme vaši objednávku\"} newer_than:21d", max:50},
-    ], 170, cache, prog, handleNew("p"));
+      {query:"in:anywhere -in:spam {připravena připraveno \"k vyzvednutí\" vyzvednutí vyzvedněte \"k výdeji\" \"k odběru\" AlzaBoxu \"čeká na vás\" \"poslední den\" uložení vyzvednuta doručena doručeno} newer_than:30d", max:150},
+      {query:"in:anywhere -in:spam {zasilkovna packeta dpd ppl gls balikovna wedo allegromail temu drmax \"česká pošta\" balík zásilka kurýr foxdeli} newer_than:30d", max:100},
+      {query:"in:anywhere -in:spam {\"předali jsme\" \"předáno dopravci\" \"převzali jsme\" \"na cestě\" \"odeslali\" \"potvrzení objednávky\" \"potvrzujeme vaši objednávku\"} newer_than:21d", max:60},
+    ], 260, cache, prog, handleNew("p"));
     const iv = await fetchMessages([
       {query:"{faktura splatnost \"k úhradě\" upomínka vyúčtování \"výzva k platbě\" uhraďte invoice \"payment due\"} newer_than:30d", max:40},
     ], 40, cache, prog, handleNew("i"));
